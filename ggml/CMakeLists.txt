@@ -380,6 +380,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_regression.cpp")
     enable_testing()
     add_executable(test_regression tests/test_regression.cpp localvqe_api.cpp)
     target_link_libraries(test_regression PRIVATE dvqe_graph)
+    add_executable(test_daf_recovery tests/test_daf_recovery.cpp)
+    target_link_libraries(test_daf_recovery PRIVATE dvqe_graph)
+    add_test(NAME daf_recovery COMMAND test_daf_recovery ${_gguf_v14fe})
+    set_tests_properties(daf_recovery PROPERTIES SKIP_RETURN_CODE 77)
 
     add_custom_target(regression-assets
         DEPENDS ${_gguf_v1} ${_gguf_v11} ${_gguf_v12} ${_gguf_v13}

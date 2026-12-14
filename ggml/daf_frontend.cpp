@@ -157,6 +157,7 @@ void daf_reset(daf_frontend& fe) {
     fe.gcc_conf = 0.0f;
     fe.cur_shift = 0;
     fe.gcc_locked = false;
+    fe.earlier_lag = -1;
     fe.ref_dline.assign(daf_frontend::G_MAXLAG + daf_frontend::M, 0);
     fe.ref_dpos = 0;
 }
@@ -201,7 +202,13 @@ static inline float log10e(float x) { return log10f(x + 1e-10f); }
 
 // ── GCC-PHAT (gated growing sum); updates fe.cur_shift every hop ───────────
 static void gcc_update(daf_frontend& fe) {
-    if (fe.gcc_locked) return;
+    // A locked positive shift makes earlier echoes non-causal. Probe a
+    // fresh window every 2 s, independent of old levels and accumulated
+    // peaks. A zero shift already covers the full causal delay range.
+    const bool probe = fe.gcc_locked;
+    if (probe && (!fe.cur_shift ||
+        (fe.n_seen - daf_frontend::G_WIN) % (4 * daf_frontend::G_HOP) >= daf_frontend::M))
+        return;
     const int W = daf_frontend::G_WIN, NF = daf_frontend::G_NFFT;
     static thread_local std::vector<float> Xr(NF/2+1), Xi(NF/2+1), Dr(NF/2+1), Di(NF/2+1);
     static thread_local std::vector<float> pad(NF), c(NF);
@@ -210,7 +217,12 @@ static void gcc_update(daf_frontend& fe) {
     rms = sqrtf(rms / W);
     fe.gcc_maxrms = std::max(fe.gcc_maxrms, rms);
     const bool keep = rms > fe.gcc_maxrms * powf(10.0f, -daf_frontend::G_GATE_DB / 20.0f);
-    if (keep) {
+    if (probe) {
+        if (rms == 0) return;
+        std::fill(fe.gcc_Sr.begin(), fe.gcc_Sr.end(), 0.f);
+        std::fill(fe.gcc_Si.begin(), fe.gcc_Si.end(), 0.f);
+    }
+    if (keep || probe) {
         std::memcpy(pad.data(), fe.ref_ring.data(), W * sizeof(float));
         std::memset(pad.data() + W, 0, (NF - W) * sizeof(float));
         rfft(pad.data(), NF, Xr.data(), Xi.data());
@@ -228,10 +240,24 @@ static void gcc_update(daf_frontend& fe) {
     irfft(fe.gcc_Sr.data(), fe.gcc_Si.data(), NF, c.data());
     int best = 0; float peak = c[0], asum = 0;
     for (int l = 0; l < daf_frontend::G_MAXLAG; l++) {
-        if (c[l] > peak) { peak = c[l]; best = l; }
+        // An earlier echo may also have reversed polarity.
+        const float score = probe ? fabsf(c[l]) : c[l];
+        if (score > peak) { peak = score; best = l; }
         asum += fabsf(c[l]);
     }
     const float conf = peak / (asum / daf_frontend::G_MAXLAG + 1e-12f);
+    if (probe) {
+        // Require two consistent peaks before disturbing a learned path.
+        // Fall back to the raw reference, which covers all G_MAXLAG lags.
+        if (conf > daf_frontend::G_CONF_THR && best < fe.cur_shift) {
+            if (fe.earlier_lag >= 0 && std::abs(best - fe.earlier_lag) <= daf_frontend::M)
+                fe.cur_shift = 0;
+            fe.earlier_lag = best;
+        } else {
+            fe.earlier_lag = -1;
+        }
+        return;
+    }
     fe.gcc_conf = conf;
     fe.cur_shift = (conf > daf_frontend::G_CONF_THR)
         ? std::max(0, best - daf_frontend::M) / daf_frontend::M * daf_frontend::M
@@ -370,24 +396,35 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
     }
 
     // ── Kalman update ──
+    // A stale or zero H cannot replenish P by itself (issue #17).
+    // Bound the prior relative to unexplained energy, before computing
+    // the gain. Cap the contribution from near-end speech. Shared across
+    // partitions, so the extra divisions run only once per bin.
+    constexpr float quiet = 1e-5f, reserve = 1e-3f;
+    float noise[NB], min_prior[NB], max_gain[NB];
+    for (int k = 0; k < NB; ++k) {
+        noise[k] = (Er[k]*Er[k] + Ei[k]*Ei[k]) / (float)N;
+        min_prior[k] = std::min(reserve, 0.001f * noise[k] / (X2[k] + 1e-8f));
+        // NLMS stability projection: mu * X2 <= 2, independent of partition.
+        max_gain[k] = 2.0f / std::max(X2[k], 1e-30f);
+    }
     const float A2 = daf_frontend::A_DECAY * daf_frontend::A_DECAY;
     for (int p = 0; p < N; p++) {
         float* __restrict pp = &fe.P[(size_t)p*NB];
         const float* __restrict hr = &fe.Hr[(size_t)p*NB];
         const float* __restrict hi = &fe.Hi[(size_t)p*NB];
         float* __restrict mp = &mu[(size_t)p*NB];
-        const float* __restrict er_ = Er.data(); const float* __restrict ei_ = Ei.data();
         const float* __restrict x2_ = X2.data(); const float* __restrict gb_ = gbin.data();
         for (int k = 0; k < NB; k++) {
-            const float Rt = (er_[k]*er_[k] + ei_[k]*ei_[k]) / (float)N;
-            const float Pe = 0.5f * pp[k] * x2_[k] + Rt;
-            float m_ = pp[k] / (Pe + 1e-10f);
+            const float prior = std::max(pp[k], min_prior[k]);
+            const float Pe = 0.5f * prior * x2_[k] + noise[k];
+            float m_ = prior / (Pe + 1e-10f);
             m_ *= gb_[k] * spart[p];
-            const float s = m_ * x2_[k];
-            if (s > 2.0f) m_ *= 2.0f / s;
+            m_ = std::min(m_, max_gain[k]);
             const float fac = std::max(1.0f - 0.5f * m_ * x2_[k], 0.0f);
-            pp[k] = std::max(A2 * fac * pp[k] + (1.0f - A2) * (hr[k]*hr[k] + hi[k]*hi[k]),
-                             1e-12f);
+            const float next = A2 * fac * prior + (1.0f - A2) * (hr[k]*hr[k] + hi[k]*hi[k]);
+            // Keep startup uncertainty and restore a reserve during quiet.
+            pp[k] = x2_[k] < quiet ? std::max(pp[k], reserve) : std::max(next, 1e-12f);
             mp[k] = m_;
         }
     }
@@ -470,7 +507,7 @@ void daf_process(daf_frontend& fe, const float* mic, const float* ref,
 void daf_prime_delay(daf_frontend& fe, const float* mic, const float* ref, int n) {
     // Estimate the bulk echo delay once over the whole signal (same gated
     // growing-sum GCC-PHAT the online path uses), keep the highest-confidence
-    // shift, then reset and freeze it so the filter is aligned from frame 0.
+    // shift, then reset and lock it so the filter is aligned from frame 0.
     // This removes the ~1-3 s online acquisition window — the dominant cause
     // of the standalone front-end's onset residual ("reverb"), which the
     // cascade's mask otherwise hides. The filter is never run here.
@@ -496,6 +533,6 @@ void daf_prime_delay(daf_frontend& fe, const float* mic, const float* ref, int n
     daf_reset(fe);
     if (best_conf > daf_frontend::G_CONF_THR) {
         fe.cur_shift = best_shift;
-        fe.gcc_locked = true;       // freeze: no online re-estimation
+        fe.gcc_locked = true;       // lock subject to earlier-lag checks
     }
 }
