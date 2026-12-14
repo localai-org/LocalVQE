@@ -61,7 +61,8 @@ struct daf_frontend {
     float gcc_maxrms = 1e-12f;
     float gcc_conf = 0.0f;                 // confidence of the last gcc_update
     int cur_shift = 0;                     // applied ref delay (samples)
-    bool gcc_locked = false;               // shift frozen after first confident
+    int earlier_lag = -1;                  // previous credible earlier peak
+    bool gcc_locked = false;               // shift locked after first confident
                                            // estimate past LOCK_AFTER (stable
                                            // ref stream; re-shifts force filter
                                            // re-convergence)
@@ -93,8 +94,8 @@ void daf_reset(daf_frontend& fe);
 
 /// One-shot global bulk-delay estimate over the whole (already-available)
 /// mic/ref signal, for non-real-time callers (file/demo). Seeds cur_shift and
-/// freezes it (gcc_locked) so the standalone filter is aligned from frame 0 —
-/// no GCC acquisition window, no mid-stream re-shift. Leaves the filter state
+/// locks it from frame 0, subject to earlier-lag checks. There is no online
+/// acquisition window. Leaves the filter state
 /// reset, ready for daf_process. Streaming/real-time callers skip this and get
 /// the normal online acquisition.
 void daf_prime_delay(daf_frontend& fe, const float* mic, const float* ref, int n);
